@@ -206,6 +206,8 @@ async def cancel(message: Message):
 async def receive_photo(message: Message, bot: Bot):
     user_id = message.from_user.id
     if not allowed(user_id):
+        await message.answer(
+    f"Добавлено в гардероб ✨
         await message.answer("Доступ пока не открыт. Используй /id.")
         return
     category = pending_category.get(user_id)
@@ -220,6 +222,12 @@ async def receive_photo(message: Message, bot: Bot):
     cur = db.execute(
         "INSERT INTO clothes(user_id,category,file_id,caption) VALUES(?,?,?,?)",
         (user_id, category, photo.file_id, caption)
+        group_id = get_group_id()
+if group_id:
+    await bot.send_message(
+        group_id,
+        f"👗 Новая вещь добавлена!\nКатегория: {category}"
+    )
     )
     db.commit()
     item_id = cur.lastrowid
