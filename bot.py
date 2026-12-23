@@ -74,6 +74,29 @@ def save_channel_id(chat_id: int):
         (str(chat_id),)
     )
     db.commit()
+    def get_group_id():
+    row = db.execute(
+        "SELECT value FROM settings WHERE key='group_id'"
+    ).fetchone()
+    return int(row["value"]) if row else None
+
+def save_group_id(chat_id: int):
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES('group_id',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(chat_id),)
+    )
+    db.commit()
+
+@dp.message(Command("setgroup"))
+async def set_group(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    if message.chat.type not in ("group", "supergroup"):
+        await message.answer("Эту команду нужно отправить в группе.")
+        return
+    save_group_id(message.chat.id)
+    await message.answer("Группа MONO Closet подключена! ✨")
 
 @dp.message(Command("id"))
 async def show_id(message: Message):
