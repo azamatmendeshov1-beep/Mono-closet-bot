@@ -1,17 +1,17 @@
 
+
 import asyncio
 import os
 import random
 import sqlite3
+import json
+import urllib.request
+import urllib.parse
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import (
-    Message,
-    ReplyKeyboardMarkup,
-    KeyboardButton
-)
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -26,13 +26,16 @@ ALLOWED_USER_IDS = {
 }
 
 DB_PATH = Path(os.getenv("DB_PATH", "data/mono_closet.sqlite3"))
-UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "data/uploads"))
-
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 if not BOT_TOKEN:
-    raise RuntimeError("Установите BOT_TOKEN в Railway Variables.")
+    raise RuntimeError("Не указан BOT_TOKEN в Railway Variables.")
+
+if OWNER_ID == 0:
+    raise RuntimeError("Не указан OWNER_ID.")
+
+if not ALLOWED_USER_IDS:
+    raise RuntimeError("Не указан ALLOWED_USER_IDS.")
 
 db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
@@ -47,32 +50,11 @@ CREATE TABLE IF NOT EXISTS clothes (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 )
 """)
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-)
-""")
-
 db.commit()
 
 dp = Dispatcher()
 
-MENU = ReplyKeyboardMarkup(
-    keyboard=[
-        [
-            KeyboardButton(text="👗 Мой гардероб"),
-            KeyboardButton(text="➕ Добавить вещь")
-        ],
-        [
-            KeyboardButton(text="✨ Собрать образ"),
-            KeyboardButton(text="🆔 Мой ID")
-        ],
-        [KeyboardButton(text="ℹ️ Помощь")]
-    ],
-    resize_keyboard=True
-)
+GIRL_ID = next(iter(ALLOWED_USER_IDS))
 
 CATEGORIES = [
     "Верх",
@@ -83,158 +65,313 @@ CATEGORIES = [
     "Аксессуары"
 ]
 
+OCCASIONS = [
+    "🎓 Учёба",
+    "💼 Работа",
+    "❤️ Свидание",
+    "🚶 Прогулка",
+    "🍽 Ресторан",
+    "🎉 Мероприятие",
+    "🏠 Повседневный образ"
+]
+
 pending_category = {}
+last_outfits = {}
+
+MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [
+            KeyboardButton(text="👗 Мой гардероб"),
+            KeyboardButton(text="➕ Добавить вещь")
+        ],
+        [
+            KeyboardButton(text="✨ AI-стилист"),
+            KeyboardButton(text="🌦 Подбор по погоде")
+        ],
+        [
+            KeyboardButton(text="💌 Поделиться образом"),
+            KeyboardButton(text="🆔 Мой ID")
+        ],
+        [KeyboardButton(text="ℹ️ Помощь")]
+    ],
+    resize_keyboard=True
+)
 
 
-def allowed(user_id: int) -> bool:
-    return user_id == OWNER_ID or user_id in ALLOWED_USER_IDS
+def is_girl(user_id):
+    return user_id == GIRL_ID
 
 
-def get_setting(key: str):
-    row = db.execute(
-        "SELECT value FROM settings WHERE key=?",
-        (key,)
-    ).fetchone()
-
-    return row["value"] if row else None
+def is_owner(user_id):
+    return user_id == OWNER_ID
 
 
-def save_setting(key: str, value: str):
-    db.execute(
+def allowed(user_id):
+    return is_girl(user_id) or is_owner(user_id)
+
+
+def get_keyboard(items, back=True):
+    keyboard = [
+        [KeyboardButton(text=item)]
+        for item in items
+    ]
+
+    if back:
+        keyboard.append([KeyboardButton(text="Отмена")])
+
+    return ReplyKeyboardMarkup(
+        keyboard=keyboard,
+        resize_keyboard=True
+    )
+
+
+def get_weather():
+    url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        + urllib.parse.urlencode({
+            "latitude": 47.0945,
+            "longitude": 51.9238,
+            "current": (
+                "temperature_2m,"
+                "apparent_temperature,"
+                "precipitation,"
+                "rain,"
+                "snowfall,"
+                "wind_speed_10m"
+            ),
+            "timezone": "Asia/Almaty"
+        })
+    )
+
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "MONO-Closet/2.0"}
+    )
+
+    with urllib.request.urlopen(request, timeout=15) as response:
+        data = json.loads(response.read().decode("utf-8"))
+
+    current = data["current"]
+
+    return {
+        "temp": current["temperature_2m"],
+        "feels": current["apparent_temperature"],
+        "rain": current["rain"],
+        "snow": current["snowfall"],
+        "precipitation": current["precipitation"],
+        "wind": current["wind_speed_10m"]
+    }
+
+
+def weather_description(weather):
+    result = []
+
+    result.append(f"Температура: {weather['temp']}°C")
+    result.append(f"Ощущается как: {weather['feels']}°C")
+    result.append(f"Ветер: {weather['wind']} км/ч")
+
+    if weather["snow"] > 0:
+        result.append("❄️ Сейчас снег.")
+
+    elif weather["rain"] > 0:
+        result.append("🌧 Сейчас дождь.")
+
+    elif weather["precipitation"] > 0:
+        result.append("🌧 Есть осадки.")
+
+    else:
+        result.append("☀️ Значительных осадков нет.")
+
+    return "\n".join(result)
+
+
+def generate_outfit(user_id, weather):
+    rows = db.execute(
         """
-        INSERT INTO settings(key, value)
-        VALUES(?, ?)
-        ON CONFLICT(key)
-        DO UPDATE SET value=excluded.value
+        SELECT id, category, file_id, caption
+        FROM clothes
+        WHERE user_id=?
         """,
-        (key, value)
+        (user_id,)
+    ).fetchall()
+
+    if len(rows) < 2:
+        return None, "Добавь минимум две вещи в гардероб."
+
+    by_category = {}
+
+    for row in rows:
+        by_category.setdefault(row["category"], []).append(row)
+
+    chosen = []
+
+    dresses = by_category.get("Платья", [])
+    tops = by_category.get("Верх", [])
+    bottoms = by_category.get("Низ", [])
+    shoes = by_category.get("Обувь", [])
+
+    # Платье или верх + низ
+    if dresses and (not tops or not bottoms or random.random() < 0.4):
+        chosen.append(random.choice(dresses))
+    else:
+        if tops:
+            chosen.append(random.choice(tops))
+
+        if bottoms:
+            chosen.append(random.choice(bottoms))
+
+    # Обувь
+    if shoes:
+        chosen.append(random.choice(shoes))
+
+    # Погода
+    cold = weather["feels"] <= 12
+    bad_weather = (
+        weather["rain"] > 0
+        or weather["snow"] > 0
+        or weather["precipitation"] > 0
     )
-    db.commit()
+    windy = weather["wind"] >= 25
+
+    outerwear = by_category.get("Верхняя одежда", [])
+
+    if (cold or bad_weather or windy) and outerwear:
+        chosen.append(random.choice(outerwear))
+
+    # Аксессуары
+    accessories = by_category.get("Аксессуары", [])
+
+    if accessories and random.random() < 0.7:
+        chosen.append(random.choice(accessories))
+
+    if not chosen:
+        return None, "Пока недостаточно вещей для образа."
+
+    return chosen, None
 
 
-def get_channel_id():
-    value = get_setting("channel_id")
-    return int(value) if value else None
+async def send_outfit(message, occasion):
+    user_id = message.from_user.id
 
+    await message.answer("✨ MONO подбирает твой образ...")
 
-def save_channel_id(chat_id: int):
-    save_setting("channel_id", str(chat_id))
-
-
-def get_group_id():
-    value = get_setting("group_id")
-    return int(value) if value else None
-
-
-def save_group_id(chat_id: int):
-    save_setting("group_id", str(chat_id))
-
-
-# ПОДКЛЮЧЕНИЕ ГРУППЫ
-
-@dp.message(Command("setgroup"))
-async def set_group(message: Message):
-    if not message.from_user or message.from_user.id != OWNER_ID:
-        await message.answer("Нет доступа.")
-        return
-
-    if message.chat.type not in ("group", "supergroup"):
-        await message.answer("Отправь эту команду в группе.")
-        return
-
-    save_group_id(message.chat.id)
-
-    await message.answer(
-        "Группа MONO Closet подключена! ✨"
-    )
-
-
-# ПРОВЕРКА РАБОТЫ В ГРУППЕ
-
-@dp.message(Command("testgroup"))
-async def test_group(message: Message):
-    await message.answer(
-        "MONO Closet работает в этой группе! ✨"
-    )
-
-
-# TELEGRAM ID
-
-@dp.message(Command("id"))
-async def show_id(message: Message):
-    await message.answer(
-        f"Твой Telegram ID: <code>{message.from_user.id}</code>",
-        parse_mode="HTML"
-    )
-
-
-# ЗАПОМИНАНИЕ КАНАЛА
-
-@dp.channel_post()
-async def remember_channel(message: Message):
-    save_channel_id(message.chat.id)
-
-
-# СТАРТ
-
-@dp.message(Command("start"))
-async def start(message: Message):
-    if not allowed(message.from_user.id):
+    try:
+        weather = await asyncio.to_thread(get_weather)
+    except Exception as error:
+        print("Weather error:", error)
         await message.answer(
-            "Привет! Это MONO Closet.\n"
-            "Доступ пока не открыт. Отправь владельцу свой ID командой /id."
+            "Не удалось получить погоду. "
+            "Попробуй ещё раз немного позже."
         )
         return
 
+    chosen, error = generate_outfit(user_id, weather)
+
+    if error:
+        await message.answer(error, reply_markup=MENU)
+        return
+
+    last_outfits[user_id] = {
+        "items": chosen,
+        "occasion": occasion,
+        "weather": weather
+    }
+
     await message.answer(
-        "Добро пожаловать в MONO Closet ✨\n"
-        "Твой личный гардероб и AI-стилист в Telegram.\n\n"
-        "Чтобы добавить вещь, нажми «➕ Добавить вещь».",
+        "✨ ТВОЙ ОБРАЗ ОТ MONO\n\n"
+        f"📍 Город: Атырау\n"
+        f"🎯 Повод: {occasion}\n\n"
+        f"🌦 Погода:\n{weather_description(weather)}\n\n"
+        "👗 Рекомендации:\n"
+        "Подобраны вещи из твоего личного гардероба."
+    )
+
+    for item in chosen:
+        caption = (
+            f"#{item['id']} · {item['category']}"
+        )
+
+        if item["caption"]:
+            caption += f"\n{item['caption']}"
+
+        await message.bot.send_photo(
+            message.chat.id,
+            item["file_id"],
+            caption=caption
+        )
+
+    advice = []
+
+    if weather["feels"] <= 12:
+        advice.append("Совет: не забудь тёплую верхнюю одежду.")
+
+    if weather["rain"] > 0 or weather["precipitation"] > 0:
+        advice.append("Совет: учитывай вероятность осадков.")
+
+    if weather["wind"] >= 25:
+        advice.append("Совет: лучше защититься от сильного ветра.")
+
+    if not advice:
+        advice.append("Погода подходит для выбранного образа!")
+
+    await message.answer(
+        "\n".join(advice)
+        + "\n\nЕсли образ понравился, можешь поделиться им с Азаматом ❤️",
         reply_markup=MENU
     )
 
 
-# ДОБАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯ
+# START
 
-@dp.message(Command("allow"))
-async def allow_user(message: Message):
-    if message.from_user.id != OWNER_ID:
-        await message.answer("Команда доступна только владельцу.")
-        return
+@dp.message(Command("start"))
+async def start(message: Message):
+    user_id = message.from_user.id
 
-    parts = (message.text or "").split()
+    if is_girl(user_id):
+        await message.answer(
+            "Добро пожаловать в MONO ✨\n\n"
+            "Твой личный гардероб и стилист.\n"
+            "Добавляй одежду и создавай образы!",
+            reply_markup=MENU
+        )
 
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Формат: /allow TELEGRAM_ID")
-        return
+    elif is_owner(user_id):
+        await message.answer(
+            "MONO подключён ❤️\n\n"
+            "Ты будешь получать образы, "
+            "которыми поделилась девушка."
+        )
 
-    user_id = int(parts[1])
-    ALLOWED_USER_IDS.add(user_id)
-
-    await message.answer(
-        f"Пользователь {user_id} получил доступ до перезапуска бота."
-    )
+    else:
+        await message.answer("Доступ закрыт.")
 
 
-# МОЙ ID
+# ID
 
+@dp.message(Command("id"))
 @dp.message(F.text == "🆔 Мой ID")
-async def my_id(message: Message):
-    await show_id(message)
+async def show_id(message: Message):
+    await message.answer(
+        f"Твой Telegram ID: {message.from_user.id}"
+    )
 
 
 # ПОМОЩЬ
 
 @dp.message(F.text == "ℹ️ Помощь")
 async def help_message(message: Message):
+    if not is_girl(message.from_user.id):
+        await message.answer("Доступ закрыт.")
+        return
+
     await message.answer(
-        "MONO Closet — личный гардероб.\n\n"
-        "/id — узнать свой ID\n"
-        "/wardrobe — список вещей\n"
-        "/suggest — подбор образа\n"
-        "/publish ID — публикация в канал\n"
-        "/setgroup — подключить группу\n"
-        "/testgroup — проверить работу в группе"
+        "MONO — твой личный стилист ✨\n\n"
+        "➕ Добавить вещь — загрузить одежду\n"
+        "👗 Мой гардероб — список одежды\n"
+        "✨ AI-стилист — подбор по поводу\n"
+        "🌦 Подбор по погоде — учёт погоды\n"
+        "💌 Поделиться образом — отправить образ Азамату\n"
+        "/id — узнать свой ID"
     )
 
 
@@ -243,8 +380,10 @@ async def help_message(message: Message):
 @dp.message(Command("wardrobe"))
 @dp.message(F.text == "👗 Мой гардероб")
 async def wardrobe(message: Message):
-    if not allowed(message.from_user.id):
-        await message.answer("Доступ пока не открыт.")
+    user_id = message.from_user.id
+
+    if not is_girl(user_id):
+        await message.answer("Доступ закрыт.")
         return
 
     rows = db.execute(
@@ -255,97 +394,83 @@ async def wardrobe(message: Message):
         ORDER BY id DESC
         LIMIT 50
         """,
-        (message.from_user.id,)
+        (user_id,)
     ).fetchall()
 
     if not rows:
         await message.answer(
-            "Гардероб пока пуст. Нажми «➕ Добавить вещь»."
+            "Твой гардероб пока пуст.",
+            reply_markup=MENU
         )
         return
 
-    lines = ["Твои вещи:"]
+    lines = ["👗 ТВОЙ ГАРДЕРОБ\n"]
 
     for row in rows:
-        extra = f" — {row['caption']}" if row["caption"] else ""
+        caption = f" — {row['caption']}" if row["caption"] else ""
         lines.append(
-            f"#{row['id']} · {row['category']}{extra}"
+            f"#{row['id']} · {row['category']}{caption}"
         )
 
     await message.answer("\n".join(lines))
 
 
-# ДОБАВИТЬ ВЕЩЬ
+# ДОБАВЛЕНИЕ
 
 @dp.message(F.text == "➕ Добавить вещь")
 async def add_clothes(message: Message):
-    if not allowed(message.from_user.id):
-        await message.answer("Доступ пока не открыт.")
+    if not is_girl(message.from_user.id):
+        await message.answer("Доступ закрыт.")
         return
 
-    keyboard = ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=category)]
-            for category in CATEGORIES
-        ] + [[KeyboardButton(text="Отмена")]],
-        resize_keyboard=True,
-        one_time_keyboard=True
-    )
-
     await message.answer(
-        "Выбери категорию вещи:",
-        reply_markup=keyboard
+        "Выбери категорию одежды:",
+        reply_markup=get_keyboard(CATEGORIES)
     )
 
-
-# ВЫБОР КАТЕГОРИИ
 
 @dp.message(F.text.in_(CATEGORIES))
 async def choose_category(message: Message):
-    if not allowed(message.from_user.id):
-        await message.answer("Доступ пока не открыт.")
+    if not is_girl(message.from_user.id):
         return
 
     pending_category[message.from_user.id] = message.text
 
     await message.answer(
-        f"Категория: {message.text}\n"
-        "Теперь отправь фотографию этой вещи."
+        f"Выбрана категория: {message.text}\n\n"
+        "Теперь отправь фотографию вещи."
     )
 
-
-# ОТМЕНА
 
 @dp.message(F.text == "Отмена")
 async def cancel(message: Message):
     pending_category.pop(message.from_user.id, None)
 
     await message.answer(
-        "Добавление отменено.",
+        "Действие отменено.",
         reply_markup=MENU
     )
 
 
-# ПРИЁМ ФОТОГРАФИЙ
+# ФОТОГРАФИИ
 
 @dp.message(F.photo)
-async def receive_photo(message: Message, bot: Bot):
+async def receive_photo(message: Message):
     user_id = message.from_user.id
 
-    if not allowed(user_id):
-        await message.answer("Доступ пока не открыт.")
+    if not is_girl(user_id):
+        await message.answer("Доступ закрыт.")
         return
 
     category = pending_category.get(user_id)
 
     if not category:
         await message.answer(
-            "Сначала нажми «➕ Добавить вещь» и выбери категорию."
+            "Сначала нажми «➕ Добавить вещь»."
         )
         return
 
     photo = message.photo[-1]
-
     caption = (message.caption or "").strip()
 
     cur = db.execute(
@@ -362,144 +487,107 @@ async def receive_photo(message: Message, bot: Bot):
     pending_category.pop(user_id, None)
 
     await message.answer(
-        f"Добавлено в гардероб ✨\n"
-        f"Номер вещи: #{item_id}\n"
+        f"✨ Вещь добавлена!\n\n"
+        f"Номер: #{item_id}\n"
         f"Категория: {category}",
         reply_markup=MENU
     )
 
-    # УВЕДОМЛЕНИЕ В ГРУППУ
 
-    group_id = get_group_id()
+# AI СТИЛИСТ
 
-    if group_id:
-        try:
+@dp.message(F.text == "✨ AI-стилист")
+async def stylist(message: Message):
+    if not is_girl(message.from_user.id):
+        await message.answer("Доступ закрыт.")
+        return
+
+    await message.answer(
+        "Куда ты сегодня собираешься? 💗",
+        reply_markup=get_keyboard(OCCASIONS)
+    )
+
+
+@dp.message(F.text.in_(OCCASIONS))
+async def choose_occasion(message: Message):
+    if not is_girl(message.from_user.id):
+        return
+
+    await send_outfit(message, message.text)
+
+
+# ПОГОДА
+
+@dp.message(F.text == "🌦 Подбор по погоде")
+async def weather_outfit(message: Message):
+    if not is_girl(message.from_user.id):
+        await message.answer("Доступ закрыт.")
+        return
+
+    await send_outfit(message, "На каждый день")
+
+
+# ПОДЕЛИТЬСЯ ОБРАЗОМ
+
+@dp.message(F.text == "💌 Поделиться образом")
+async def share_outfit(message: Message, bot: Bot):
+    user_id = message.from_user.id
+
+    if not is_girl(user_id):
+        await message.answer("Доступ закрыт.")
+        return
+
+    outfit = last_outfits.get(user_id)
+
+    if not outfit:
+        await message.answer(
+            "Сначала создай образ с помощью стилиста."
+        )
+        return
+
+    try:
+        weather = outfit["weather"]
+
+        await bot.send_message(
+            OWNER_ID,
+            "💌 Девушка поделилась образом!\n\n"
+            f"🎯 Повод: {outfit['occasion']}\n"
+            f"🌡 Температура: {weather['temp']}°C\n"
+            f"🌬 Ощущается как: {weather['feels']}°C\n"
+            "👗 Её выбранный комплект:"
+        )
+
+        for item in outfit["items"]:
+            caption = f"#{item['id']} · {item['category']}"
+
+            if item["caption"]:
+                caption += f"\n{item['caption']}"
+
             await bot.send_photo(
-                group_id,
-                photo.file_id,
-                caption=(
-                    "👗 Новая вещь добавлена в MONO Closet!\n"
-                    f"Категория: {category}\n"
-                    f"Номер вещи: #{item_id}"
-                )
+                OWNER_ID,
+                item["file_id"],
+                caption=caption
             )
-        except Exception as error:
-            print(f"Ошибка отправки в группу: {error}")
 
-
-# ПОДБОР ОБРАЗА
-
-@dp.message(Command("suggest"))
-@dp.message(F.text == "✨ Собрать образ")
-async def suggest(message: Message, bot: Bot):
-    if not allowed(message.from_user.id):
-        await message.answer("Доступ пока не открыт.")
-        return
-
-    rows = db.execute(
-        """
-        SELECT id, category, file_id, caption
-        FROM clothes
-        WHERE user_id=?
-        """,
-        (message.from_user.id,)
-    ).fetchall()
-
-    if len(rows) < 2:
         await message.answer(
-            "Добавь хотя бы две вещи для подбора образа."
-        )
-        return
-
-    chosen = []
-    used_categories = set()
-
-    for row in rows:
-        if row["category"] not in used_categories:
-            chosen.append(row)
-            used_categories.add(row["category"])
-
-    random.shuffle(chosen)
-    chosen = chosen[:4]
-
-    await message.answer(
-        "Вот один из вариантов сочетания:"
-    )
-
-    for row in chosen:
-        await bot.send_photo(
-            message.chat.id,
-            row["file_id"],
-            caption=(
-                f"#{row['id']} · {row['category']}"
-                + (f"\n{row['caption']}" if row["caption"] else "")
-            )
+            "❤️ Готово! Образ отправлен Азамату."
         )
 
-    await message.answer(
-        "Это базовый автоматический подбор образа ✨",
-        reply_markup=MENU
-    )
+    except Exception as error:
+        print("Share error:", error)
 
-
-# ПУБЛИКАЦИЯ В КАНАЛ
-
-@dp.message(Command("publish"))
-async def publish(message: Message, bot: Bot):
-    if not allowed(message.from_user.id):
-        await message.answer("Доступ пока не открыт.")
-        return
-
-    parts = (message.text or "").split()
-
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Формат: /publish ID_ВЕЩИ")
-        return
-
-    channel_id = get_channel_id()
-
-    if not channel_id:
         await message.answer(
-            "Сначала добавь бота администратором в канал "
-            "и опубликуй там тестовое сообщение."
+            "Не удалось отправить образ.\n"
+            "Проверь, нажал ли Азамат /start в боте."
         )
-        return
-
-    row = db.execute(
-        """
-        SELECT category, file_id, caption
-        FROM clothes
-        WHERE id=? AND user_id=?
-        """,
-        (int(parts[1]), message.from_user.id)
-    ).fetchone()
-
-    if not row:
-        await message.answer("Вещь не найдена.")
-        return
-
-    caption = f"MONO Closet ✨\n{row['category']}"
-
-    if row["caption"]:
-        caption += f"\n{row['caption']}"
-
-    await bot.send_photo(
-        channel_id,
-        row["file_id"],
-        caption=caption
-    )
-
-    await message.answer(
-        "Опубликовано в канале MONO Closet ✨"
-    )
 
 
-# ЗАПУСК БОТА
+# ЗАПУСК
 
 async def main():
     bot = Bot(token=BOT_TOKEN)
 
-    print("MONO Closet запущен!")
+    print("MONO 2.0 запущен!")
 
     try:
         await dp.start_polling(
@@ -508,6 +596,7 @@ async def main():
         )
     finally:
         await bot.session.close()
+        db.close()
 
 
 if __name__ == "__main__":
