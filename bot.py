@@ -62,9 +62,10 @@ pending_category = {}
 
 def allowed(user_id: int) -> bool:
     return user_id == OWNER_ID or user_id in ALLOWED_USER_IDS
-
 def get_channel_id():
-    row = db.execute("SELECT value FROM settings WHERE key='channel_id'").fetchone()
+    row = db.execute(
+        "SELECT value FROM settings WHERE key='channel_id'"
+    ).fetchone()
     return int(row["value"]) if row else None
 
 def save_channel_id(chat_id: int):
@@ -74,12 +75,14 @@ def save_channel_id(chat_id: int):
         (str(chat_id),)
     )
     db.commit()
-    def get_group_id():
+
+
+def get_group_id():
     row = db.execute(
         "SELECT value FROM settings WHERE key='group_id'"
     ).fetchone()
     return int(row["value"]) if row else None
-
+    
 def save_group_id(chat_id: int):
     db.execute(
         "INSERT INTO settings(key,value) VALUES('group_id',?) "
@@ -87,6 +90,19 @@ def save_group_id(chat_id: int):
         (str(chat_id),)
     )
     db.commit()
+@dp.message(Command("setgroup"))
+async def set_group(message: Message):
+    if message.from_user.id != OWNER_ID:
+        await message.answer("Нет доступа.")
+        return
+
+    if message.chat.type not in ("group", "supergroup"):
+        await message.answer("Отправь команду в группе.")
+        return
+
+    save_group_id(message.chat.id)
+    await message.answer("Группа MONO Closet подключена! ✨")
+
 
 @dp.message(Command("setgroup"))
 async def set_group(message: Message):
@@ -203,39 +219,65 @@ async def cancel(message: Message):
     await message.answer("Добавление отменено.", reply_markup=MENU)
 
 @dp.message(F.photo)
+@dp.message(F.photo)
 async def receive_photo(message: Message, bot: Bot):
     user_id = message.from_user.id
+
     if not allowed(user_id):
         await message.answer(
-    f"Добавлено в гардероб ✨
-        await message.answer("Доступ пока не открыт. Используй /id.")
+            "Доступ пока не открыт. Используй /id."
+        )
         return
+
     category = pending_category.get(user_id)
+
     if not category:
-        await message.answer("Сначала нажми «➕ Добавить вещь» и выбери категорию.")
+        await message.answer(
+            "Сначала нажми «➕ Добавить вещь» и выбери категорию."
+        )
         return
+
     photo = message.photo[-1]
+
     file_info = await bot.get_file(photo.file_id)
-    local_name = UPLOAD_DIR / f"{user_id}_{photo.file_unique_id}.jpg"
-    await bot.download_file(file_info.file_path, destination=local_name)
+
+    local_name = UPLOAD_DIR / (
+        f"{user_id}_{photo.file_unique_id}.jpg"
+    )
+
+    await bot.download_file(
+        file_info.file_path,
+        destination=local_name
+    )
+
     caption = (message.caption or "").strip()
+
     cur = db.execute(
-        "INSERT INTO clothes(user_id,category,file_id,caption) VALUES(?,?,?,?)",
+        "INSERT INTO clothes(user_id,category,file_id,caption) "
+        "VALUES(?,?,?,?)",
         (user_id, category, photo.file_id, caption)
-        group_id = get_group_id()
-if group_id:
-    await bot.send_message(
-        group_id,
-        f"👗 Новая вещь добавлена!\nКатегория: {category}"
     )
-    )
+
     db.commit()
+
     item_id = cur.lastrowid
     pending_category.pop(user_id, None)
+
     await message.answer(
-        f"Добавлено в гардероб ✨\nНомер вещи: #{item_id}\nКатегория: {category}",
+        f"Добавлено в гардероб ✨\n"
+        f"Номер вещи: #{item_id}\n"
+        f"Категория: {category}",
         reply_markup=MENU
     )
+
+    group_id = get_group_id()
+
+    if group_id:
+        await bot.send_message(
+            group_id,
+            f"👗 Новая вещь добавлена!\n"
+            f"Категория: {category}"
+        )
 
 @dp.message(Command("suggest"))
 @dp.message(F.text == "✨ Собрать образ")
